@@ -708,7 +708,19 @@ async function handleChat(req, res) {
         cb();
       },
     });
-    Readable.fromWeb(up.body).pipe(tap).pipe(res);
+    // 上游在传输中途断连（RST / ECONNRESET / TLS 中断）时，Readable.fromWeb(up.body) 会触发 'error'；
+    // 而 .pipe() 不转发错误——只要没有监听者，就会变成未处理的 'error' 事件并让整个进程以退出码 1 终止。
+    // 因此三个流都必须挂错误处理：出错即拆掉管道并结束本次响应（SSE 已开始透传，无法重试，只能如实收尾）。
+    const src = Readable.fromWeb(up.body);
+    const onStreamError = (e) => {
+      console.error(`[警告] 流式上游连接中断（已结束本次响应，进程继续运行）：${e?.message || e}`);
+      for (const s of [src, tap]) { try { s.destroy(); } catch { /* 已销毁 */ } }
+      try { if (!res.writableEnded) res.end(); } catch { /* 客户端可能已断开 */ }
+    };
+    src.on('error', onStreamError);
+    tap.on('error', onStreamError);
+    res.on('error', onStreamError);
+    src.pipe(tap).pipe(res);
     return;
   }
 
