@@ -10,6 +10,7 @@
   },
   "scripts": {
     "start": "node server.js",
-    "test": "node test/stream-interrupt.test.mjs"
+    "supervise": "node supervise.mjs node server.js",
+    "test": "node test/upstream-model.test.mjs && node test/console-render.test.mjs && node test/stream-interrupt.test.mjs"
   }
 }

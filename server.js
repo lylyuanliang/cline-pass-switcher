@@ -45,7 +45,8 @@ const DEFAULT_CONFIG = {
     'cline-pass/qwen3.7-max',
   ],
   // modelId -> { upstreams: string[]（有序优先列表，空=自动）, exclude: string[]（排除列表，优先级高于勾选）,
-  //              pinMode: 'strict'|'preferred', sort: 'cost'|'ttft'|'tps'|null }
+  //              pinMode: 'strict'|'preferred', sort: 'cost'|'ttft'|'tps'|null,
+  //              upstreamModel: string|null（上游模型覆盖：发往网关时把 model 换成它，空=不覆盖）}
   // 请求按 upstreams 顺序逐个钉住尝试：第一个异常（非 200 / 网络失败 / 超时）自动顺切下一个，
   // 全部失败才把最后一个错误透传给客户端；exclude 中的上游永不被使用（自动模式下注入排除偏好）。
   // upstream 为旧版单上游兼容镜像（取列表第一个），maxRetries 已退役（旧值仅作回滚兼容保留在文件里）。
@@ -61,8 +62,14 @@ function loadJson(file, fallback) {
 }
 const config = { ...DEFAULT_CONFIG, ...loadJson(CONFIG_PATH, {}) };
 const META = loadJson(META_PATH, { models: {}, history: [], catalog: null, orModelsFetchedAt: 0, orModelList: null });
-const saveConfig = () => fs.writeFileSync(CONFIG_PATH, JSON.stringify(config, null, 2));
-const saveMeta = () => fs.writeFileSync(META_PATH, JSON.stringify(META, null, 2));
+// 落盘失败（磁盘满、杀软/同步盘占用文件、只读目录）绝不能让请求链路崩掉：
+// 这两个函数会被每次请求调用（record → saveMeta），抛出去就会顺着流事件变成致命错误。
+const writeFileLoud = (file, data, what) => {
+  try { fs.writeFileSync(file, data); }
+  catch (e) { console.error(`[错误] 写入 ${what} 失败（本次改动未持久化）：${e.message}`); }
+};
+const saveConfig = () => writeFileLoud(CONFIG_PATH, JSON.stringify(config, null, 2), 'config.json');
+const saveMeta = () => writeFileLoud(META_PATH, JSON.stringify(META, null, 2), 'metadata.json');
 // 旧版单 apiKey 迁移为账号池
 if ((!Array.isArray(config.accounts) || config.accounts.length === 0) && config.apiKey) {
   config.accounts = [{ name: '默认账号', key: config.apiKey, enabled: true }];
@@ -248,7 +255,10 @@ function parseTier0(plan) {
   return [...new Set([m[1], ...m[2].split(/,\s*|\s+and\s+/).map((s) => s.trim()).filter(Boolean)])];
 }
 
-async function probeModel(modelId) {
+// probeModel(请求用的模型, 记录用的配置键)：
+// 配置了上游模型覆盖时，探测要打在真正会被请求的上游模型上——否则探测出来的渠道清单
+// 是那个已经用不上的订阅模型路由（例如私有单渠道），对实际请求没有参考价值。
+async function probeModel(modelId, storeKey = modelId) {
   const acc = pickAccount();
   const t0 = Date.now();
   const body = { model: modelId, messages: [{ role: 'user', content: 'Reply with the word OK' }], max_tokens: 256 };
@@ -274,30 +284,38 @@ async function probeModel(modelId) {
       orSlug = res.slug;
     } catch { /* 公开接口失败不影响探测结果 */ }
   }
-  const prev = META.models[modelId] || {};
+  const prev = META.models[storeKey] || {};
   const detail = { ...prev.upstreamDetail };
   for (const e of endpoints) detail[e.slug] = e;
-  const upstreams = r.pipeline === 'planner'
+  const fresh = r.pipeline === 'planner'
     ? [...new Set([...(harvest || []), ...r.fallbacks])]
     : [...new Set([...r.fallbacks, ...(harvest || []), ...Object.keys(detail)])];
+  // 只增不删：探测拿不到渠道清单时（网关改绑私有渠道，或 __probe__ 报错通道失效），
+  // 直接覆盖会把上一次拿到的渠道清成 0，看起来像"从来没探测到"。
+  const upstreams = [...new Set([...fresh, ...(prev.upstreams || [])])];
+  const canonicalSlug = r.canonicalSlug || prev.canonicalSlug || null;
   const tier0 = [...new Set([...(prev.tier0 || []), ...parseTier0(r.plan)])];
-  META.models[modelId] = {
+  META.models[storeKey] = {
     ...prev,
     ok: true,
     pipeline: r.pipeline,
     pinnable: !!r.pipeline,
     availableProviders: harvest || prev.availableProviders || [],
-    canonicalSlug: r.canonicalSlug,
-    openrouterSlug: orSlug,
+    canonicalSlug,
+    // 私有单渠道（private/xxx-contributor 这类）：由网关改绑、没有备选渠道，钉上游也不生效
+    privateChannel: /^private\//.test(String(canonicalSlug || '')),
+    openrouterSlug: orSlug || prev.openrouterSlug || null,
     upstreamDetail: detail,
     upstreams,
+    freshUpstreams: fresh.length,
+    probeTarget: modelId,                                 // 本次探测实际打在上游的模型（覆盖生效时不等于配置键）
     tier0,
     lastProvider: r.finalProvider || prev.lastProvider,
     lastMs: ms,
     probedAt: Date.now(),
   };
   saveMeta();
-  return { ok: true, ms, ...META.models[modelId] };
+  return { ok: true, ms, ...META.models[storeKey] };
 }
 
 // 上游渠道可用性分类：渠道被单独钉住时的真实状态
@@ -336,13 +354,15 @@ async function validateUpstreams(modelId) {
   const meta = META.models[modelId] || {};
   const list = meta.upstreams || [];
   const pipeline = meta.pipeline;
+  // 与探测一致：配了上游模型覆盖就对该上游模型实测渠道，否则测的还是用不上的订阅模型路由
+  const target = normalizeUpstreamModel(config.perModel[modelId]?.upstreamModel) || modelId;
   const acc = pickAccount();
   const results = {};
   const batch = 5;
   for (let i = 0; i < list.length; i += batch) {
     await Promise.all(list.slice(i, i + batch).map(async (slug) => {
       const t0 = Date.now();
-      const base = { model: modelId, messages: [{ role: 'user', content: 'hi' }], max_tokens: 16 };
+      const base = { model: target, messages: [{ role: 'user', content: 'hi' }], max_tokens: 16 };
       const body = pipeline === 'planner'
         ? { ...base, providerOptions: { gateway: { only: [slug] } } }
         : { ...base, provider: { only: [slug] } };
@@ -424,6 +444,23 @@ function record(modelId, info) {
     st.lastError = info.error || null;
   }
   saveMeta();
+}
+
+// ---------- 上游模型覆盖（模型别名） ----------
+// 背景（2026-10-14 实测）：Cline 网关会把部分订阅模型改绑到私有单渠道
+// （如 cline-pass/deepseek-v4.1-flash → private/deepseek-v4p1-flash-contributor，provider
+// openai-compatible-private，fallbacksAvailable 为空），此时该模型没有可选上游；而 planner(Vercel)
+// 管道上的 provider 偏好（only/order/sort）已被网关忽略（实测任何写法都落到同一家）。
+// 唯一还能改变路由结果的开关，就是把请求里的 model 换成目标上游模型（网关目录里的模型 id，
+// 例如 deepseek/deepseek-v4.1-flash，其可用渠道池里包含 deepseek）。
+const UPSTREAM_MODEL_RE = /^[a-z0-9][a-z0-9._-]*\/[a-z0-9][a-z0-9._-]*(:[a-z0-9-]+)?$/i;
+function isValidUpstreamModel(v) {
+  return typeof v === 'string' && v.length > 0 && v.length <= 120 && UPSTREAM_MODEL_RE.test(v);
+}
+// 覆盖值统一走这里读取：非法/空值一律当作「不覆盖」，绝不让脏值进到请求体
+function normalizeUpstreamModel(v) {
+  const s = String(v ?? '').trim();
+  return isValidUpstreamModel(s) ? s : null;
 }
 
 // ---------- 聊天代理 ----------
@@ -549,17 +586,27 @@ async function attemptOnce(modelId, body, attempt, signal) {
 // 流式：首包前（网关以 JSON 而非 SSE 应答错误）仍可切换；SSE 一旦开始即透传，无法重试。
 // 每次尝试有独立的超时中止（attemptTimeoutMs）；客户端断开会中止当前尝试。
 // 返回 { status, out, routing, acc, trace, streamUp? } —— trace 为逐次尝试 [{ upstream, status, ms, note }]
-async function runChatChain(req, body, modelId, cfg, { stream = false, attemptTimeoutMs = 120000 } = {}) {
+// 需要 res 是为了监听客户端断开：实测 Node 24 下客户端取消不会触发 req 的 'close'，只有 res 会。
+async function runChatChain(req, res, body, modelId, cfg, { stream = false, attemptTimeoutMs = 120000 } = {}) {
   const attempts = buildAttempts(modelId, cfg);
   const trace = [];
   const t0 = Date.now();
   let last = null;
   let activeCtrl = null;            // 当前尝试的 AbortController；流式成功后保持指向该次 fetch，用于断连时中止上游 body
   let keepCloseHook = false;        // 流式 SSE 建立后，close 钩子要保留到流结束
-  const onClientClose = () => { if (activeCtrl) activeCtrl.abort(); };
+  // 客户端是否已断开：中断时用来区分"上游断了"和"客户端自己取消了"（后者会顺手终止上游 body，
+  // 不区分的话历史里会把用户点停止也记成上游故障）
+  const clientState = { closed: false };
+  const onClientClose = () => { clientState.closed = true; if (activeCtrl) activeCtrl.abort(); };
+  // 客户端断开必须靠响应对象的 'close'：实测 Node 24 下客户端取消时请求对象（req）不会触发 'close'，
+  // 只挂 req 等于这段逻辑是死代码——客户端点了停止，代理仍会替它把整段回答拉完（白花配额），
+  // 而这条没人读的孤儿流之后被网关掐断，正是历史上那些"无规律 ECONNRESET 崩溃"的来源。
   req.on('close', onClientClose);
+  res.on('close', onClientClose);
   try {
     for (const attempt of attempts) {
+      // 客户端已经断开：这次请求已经没有收件人了，不必再为它尝试下一个渠道
+      if (clientState.closed) break;
       const t1 = Date.now();
       const ctrl = new AbortController();
       activeCtrl = ctrl;
@@ -631,7 +678,7 @@ async function runChatChain(req, body, modelId, cfg, { stream = false, attemptTi
           // 真 SSE：firstChunk 与剩余 body 串联透传（SSE 开始后无法重试）；close 钩子保留用于客户端断开时中止上游
           keepCloseHook = true;
           trace.push({ upstream: attempt.upstream, status: 200, ms, note: 'stream' });
-          return { status: 200, streamUp: up, streamHead: firstChunk, acc, trace, t0 };
+          return { status: 200, streamUp: up, streamHead: firstChunk, acc, trace, t0, clientState };
         }
         // 非流式
         const r = await attemptOnce(modelId, body, attempt, ctrl.signal);
@@ -647,7 +694,10 @@ async function runChatChain(req, body, modelId, cfg, { stream = false, attemptTi
       }
     }
   } finally {
-    if (!keepCloseHook) req.off('close', onClientClose);
+    if (!keepCloseHook) {
+      req.off('close', onClientClose);
+      res.off('close', onClientClose);
+    }
   }
   return { ...last, status: last?.status ?? 502, trace, t0, netError: last?.netError || null };
 }
@@ -662,8 +712,12 @@ async function handleChat(req, res) {
   const cfg = config.perModel[modelId] || {};
   const targets = buildAttempts(modelId, cfg).map((a) => a.upstream).filter(Boolean);
   const isStream = !!body.stream;
+  // 上游模型覆盖：只替换发往网关的 model 字段；代理对外的模型名（modelId）与配置键保持不变，
+  // 因此客户端仍用 cline-pass/* 调用，计费/观测口径也不会跟着变。
+  const upstreamModel = normalizeUpstreamModel(cfg.upstreamModel);
+  const sendBody = upstreamModel ? { ...body, model: upstreamModel } : body;
 
-  const chain = await runChatChain(req, body, modelId, cfg, { stream: isStream });
+  const chain = await runChatChain(req, res, sendBody, modelId, cfg, { stream: isStream });
 
   if (isStream && chain.streamUp) {
     // 流式透传：先写已探测的首块，再接剩余 body；tap 在结束时回读路由元数据并记录
@@ -677,6 +731,7 @@ async function handleChat(req, res) {
       Connection: 'keep-alive',
       'Access-Control-Allow-Origin': '*',
       'X-Cline-Target-Upstream': targets.length ? targets.join('>') : 'auto',
+      'X-Cline-Upstream-Model': headerSafe(upstreamModel || modelId),
       'X-Cline-Attempts': String(chain.trace.length),
       'X-Cline-Account': headerSafe(acc.name),
     });
@@ -704,7 +759,7 @@ async function handleChat(req, res) {
           provider = fp ? fp[1] : null;
           canonical = cs ? cs[1] : null;
         }
-        record(modelId, { provider, canonical, ms: Date.now() - t0, stream: true, error: null, account: acc.name, attempts: chain.trace.map((t) => t.upstream || 'auto') });
+        record(modelId, { provider, canonical, upstreamModel, ms: Date.now() - t0, stream: true, error: null, account: acc.name, attempts: chain.trace.map((t) => t.upstream || 'auto') });
         cb();
       },
     });
@@ -712,14 +767,36 @@ async function handleChat(req, res) {
     // 而 .pipe() 不转发错误——只要没有监听者，就会变成未处理的 'error' 事件并让整个进程以退出码 1 终止。
     // 因此三个流都必须挂错误处理：出错即拆掉管道并结束本次响应（SSE 已开始透传，无法重试，只能如实收尾）。
     const src = Readable.fromWeb(up.body);
-    const onStreamError = (e) => {
-      console.error(`[警告] 流式上游连接中断（已结束本次响应，进程继续运行）：${e?.message || e}`);
+    let settled = false;   // 一次请求只收尾/记录一次：出错的可能不止一个流
+    const onStreamError = (where, e) => {
+      const msg = e?.message || String(e || 'unknown');
+      // 客户端自己断开时会连带终止上游 body，两者都会报同一个错；按"客户端是否已断开"定性，
+      // 否则"用户点了停止"会被历史记成上游故障，反而看不出真正的上游中断规律
+      const origin = chain.clientState?.closed ? 'client' : where;
+      if (settled) { console.error(`[警告] 流式链路再次报错（${origin}）：${msg}`); return; }
+      settled = true;
+      console.error(`[警告] 流式响应中断（${origin}）：${msg} —— 已结束本次响应，进程继续运行`);
+      // 这类中断以前会直接杀掉进程、什么都不留下，正是"崩溃看不出规律"的原因；现在也落一笔历史
+      // （记历史是尽力而为：写盘失败不能反过来把这次请求的收尾也毁掉）
+      try {
+        record(modelId, {
+          ms: Date.now() - t0,
+          stream: true,
+          interrupted: true,
+          upstreamModel,
+          error: `stream interrupted (${origin}): ${msg}`,
+          account: acc.name,
+          attempts: chain.trace.map((t) => t.upstream || 'auto'),
+        });
+      } catch (re) {
+        console.error(`[警告] 记录中断历史失败：${re?.message || re}`);
+      }
       for (const s of [src, tap]) { try { s.destroy(); } catch { /* 已销毁 */ } }
       try { if (!res.writableEnded) res.end(); } catch { /* 客户端可能已断开 */ }
     };
-    src.on('error', onStreamError);
-    tap.on('error', onStreamError);
-    res.on('error', onStreamError);
+    src.on('error', (e) => onStreamError('upstream', e));
+    tap.on('error', (e) => onStreamError('pipe', e));
+    res.on('error', (e) => onStreamError('client', e));
     src.pipe(tap).pipe(res);
     return;
   }
@@ -734,6 +811,7 @@ async function handleChat(req, res) {
   record(modelId, {
     provider: routing.finalProvider || null,
     canonical: routing.canonicalSlug || null,
+    upstreamModel,
     ms: Date.now() - chain.t0,
     stream: false,
     attempts: chain.trace.map((t) => t.upstream || 'auto'),
@@ -745,6 +823,7 @@ async function handleChat(req, res) {
     'Content-Type': 'application/json',
     'Access-Control-Allow-Origin': '*',
     'X-Cline-Target-Upstream': targets.length ? targets.join('>') : 'auto',
+    'X-Cline-Upstream-Model': headerSafe(upstreamModel || modelId),
     'X-Cline-Actual-Upstream': routing.finalProvider || 'unknown',
     'X-Cline-Canonical-Model': routing.canonicalSlug || '',
     'X-Cline-Attempts': String(chain.trace.length),
@@ -797,34 +876,40 @@ const server = http.createServer(async (req, res) => {
     if (req.method === 'POST' && p === '/api/probe') {
       const { model } = await JSON.parse(await readBody(req).then((b) => b.toString()));
       if (!model) return sendJSON(res, 400, { error: 'model required' });
-      const r = await probeModel(model);
+      // 配了上游模型覆盖就探测那个上游模型（真正会被请求的目标），结果仍记在该订阅模型的配置键下
+      const target = normalizeUpstreamModel(config.perModel[model]?.upstreamModel) || model;
+      const r = await probeModel(target, model);
       return sendJSON(res, r.ok ? 200 : 502, r);
     }
     if (req.method === 'POST' && p === '/api/test') {
-      // 临时配置可带 upstreams/exclude（数组）或旧版 upstream（单值），完整走故障转移链路
-      const { model, upstream, upstreams, exclude } = await JSON.parse(await readBody(req).then((b) => b.toString()));
+      // 临时配置可带 upstreams/exclude（数组）或旧版 upstream（单值），也可临时覆盖 upstreamModel
+      const { model, upstream, upstreams, exclude, upstreamModel } = await JSON.parse(await readBody(req).then((b) => b.toString()));
       if (!model) return sendJSON(res, 400, { error: 'model required' });
       const t0 = Date.now();
       const cfg = { ...(config.perModel[model] || {}) };
       if (upstreams !== undefined) cfg.upstreams = upstreams;
       else if (upstream !== undefined) cfg.upstreams = upstream ? [upstream] : [];
       if (exclude !== undefined) cfg.exclude = exclude;
-      const body = { model, messages: [{ role: 'user', content: 'Reply with the word OK' }], max_tokens: 256 };
-      const chain = await runChatChain(req, body, model, cfg, { stream: false, attemptTimeoutMs: 180000 });
+      if (upstreamModel !== undefined) cfg.upstreamModel = normalizeUpstreamModel(upstreamModel);
+      const sendModel = cfg.upstreamModel || model;
+      const body = { model: sendModel, messages: [{ role: 'user', content: 'Reply with the word OK' }], max_tokens: 256 };
+      const chain = await runChatChain(req, res, body, model, cfg, { stream: false, attemptTimeoutMs: 180000 });
       const trace = chain.trace || [];
       if (chain.status !== 200) {
         return sendJSON(res, 200, {
           ok: false, error: (chain.out?.error?.message || 'upstream error').slice?.(0, 400) || 'upstream error',
           targets: (cfg.upstreams || []).filter(Boolean), exclude: cfg.exclude || [], trace,
+          upstreamModel: cfg.upstreamModel || null, sentModel: sendModel,
         });
       }
       const r = parseRouting(chain.out);
-      record(model, { provider: r.finalProvider, canonical: r.canonicalSlug, ms: Date.now() - t0, stream: false, attempts: trace.map((t) => t.upstream || 'auto'), error: null, account: chain.acc?.name || null });
+      record(model, { provider: r.finalProvider, canonical: r.canonicalSlug, upstreamModel: cfg.upstreamModel || null, ms: Date.now() - t0, stream: false, attempts: trace.map((t) => t.upstream || 'auto'), error: null, account: chain.acc?.name || null });
       return sendJSON(res, 200, {
         ok: true, ms: Date.now() - t0,
         targets: (cfg.upstreams || []).filter(Boolean), exclude: cfg.exclude || [],
         actual: r.finalProvider, actualName: r.finalProviderName, pipeline: r.pipeline, pinnable: r.pipeline !== null,
         canonicalSlug: r.canonicalSlug, fallbacks: r.fallbacks, content: (r.content || '').slice(0, 120),
+        upstreamModel: cfg.upstreamModel || null, sentModel: sendModel,
         account: chain.acc?.name || null, trace,
       });
     }
@@ -910,6 +995,15 @@ const server = http.createServer(async (req, res) => {
           const exclude = normalize(c.exclude);
           const excl = new Set(exclude);
           upstreams = upstreams.filter((u) => !excl.has(u)); // 同时出现以 exclude 为准
+          // upstreamModel：显式传 "" / null = 清除覆盖；字段缺失（旧版页面）时保留原值，避免误清
+          let upstreamModel = config.perModel[m]?.upstreamModel ?? null;
+          if (c.upstreamModel !== undefined) {
+            const raw = c.upstreamModel === null ? '' : String(c.upstreamModel).trim();
+            if (raw && !isValidUpstreamModel(raw)) {
+              return sendJSON(res, 400, { error: { message: `上游模型格式不合法：${raw.slice(0, 60)}（应为 provider/model，如 deepseek/deepseek-v4.1-flash）` } });
+            }
+            upstreamModel = raw || null;
+          }
           const upstream = upstreams[0] || null; // 旧字段兼容镜像
           config.perModel[m] = {
             upstream,
@@ -917,6 +1011,7 @@ const server = http.createServer(async (req, res) => {
             exclude,
             pinMode: c.pinMode === 'preferred' ? 'preferred' : 'strict',
             sort: ['cost', 'ttft', 'tps'].includes(c.sort) ? c.sort : null,
+            upstreamModel,
           };
         }
         saveConfig();
@@ -942,6 +1037,19 @@ const headerSafe = (s) => String(s ?? '').replace(/[^\x20-\x7E]/g, '').trim().sl
 
 server.on('error', (e) => {
   console.error(`[错误] 端口 ${config.port} 监听失败（可能被占用）：${e.message}`);
+  process.exit(1);
+});
+
+// ---------- 进程级兜底 ----------
+// 原则：代理不该被单条坏连接带走，但也不该带着不可信的状态硬撑。
+// - 未处理的 Promise 拒绝：记日志后继续（失败已隔离在单次请求内，不破坏进程结构）
+// - 未捕获异常：流/连接状态可能已经不可信，记日志后受控退出（退出码 1），交给外部看护进程重启
+//   （看护用法：node supervise.mjs node server.js，或用 start_cline_pass_switcher.bat 启动）
+process.on('unhandledRejection', (reason) => {
+  console.error(`[错误] 未处理的 Promise 拒绝（已忽略，进程继续运行）：${reason?.stack || reason}`);
+});
+process.on('uncaughtException', (e) => {
+  console.error(`[致命] 未捕获异常，进程受控退出（交由看护进程重启）：${e?.stack || e}`);
   process.exit(1);
 });
 

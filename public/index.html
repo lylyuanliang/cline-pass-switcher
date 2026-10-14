@@ -82,6 +82,15 @@
   .trace .tr { font-family: Consolas, monospace; }
   .trace .tr.ok { color: var(--green); }
   .trace .tr.bad { color: var(--orange); }
+  /* 上游模型覆盖（发往网关的 model 替换） */
+  .ovr { display: flex; gap: 4px; margin-top: 4px; align-items: center; }
+  .ovr input { flex: 1; min-width: 150px; max-width: 250px; background: var(--card2); color: var(--text); border: 1px solid var(--border); border-radius: 6px; padding: 4px 7px; font-size: 11.5px; font-family: Consolas, monospace; }
+  .ovr input:focus { outline: none; border-color: var(--accent); }
+  .ovr-badge:empty { display: none; }
+  .up-add { display: flex; gap: 6px; margin-top: 8px; align-items: center; }
+  .up-add input { flex: 1; min-width: 170px; background: var(--card); color: var(--text); border: 1px solid var(--border); border-radius: 6px; padding: 5px 8px; font-size: 12px; font-family: Consolas, monospace; }
+  .up-add input:focus { outline: none; border-color: var(--accent); }
+  .ups-note { color: var(--dim); font-size: 11px; margin-top: 6px; line-height: 1.6; }
 </style>
 </head>
 <body>
@@ -96,7 +105,7 @@
   </div>
 
   <h1>Cline Pass 上游控制台</h1>
-  <div class="sub">本地代理 + 观测面板 —— 枚举订阅模型背后的上游，多上游按优先级自动故障转移，支持精确钉住 / 优先回退 / 排除上游 / 成本·首字·吞吐排序</div>
+  <div class="sub">本地代理 + 观测面板 —— 枚举订阅模型背后的上游，多上游按优先级自动故障转移，支持上游模型覆盖 / 优先回退 / 排除上游 / 成本·首字·吞吐排序</div>
 
   <div id="noKeyBanner" class="banner" style="display:none; border-left-color: var(--red);">
     <b>尚未配置上游 API Key：</b>在下方「账号管理」添加你的 Cline Pass 账号（sk_ 开头的 key）并保存即可开始使用；也可通过 config.json 的 accounts 或环境变量 CLINE_PASS_KEY 提供。
@@ -104,15 +113,11 @@
 
   <div class="banner">
     <b>实测结论（决定了本工具的工作方式）：</b><br>
-    ① <b>上游可枚举、可观测</b>：订阅模型响应元数据里带背后真正的模型 ID、可用上游列表与本次实际命中的上游；
-    「探测」按钮还会用一次零 token 消耗的假上游请求让网关报出精确的可用上游清单（直连→OpenRouter，规划器→Vercel AI Gateway）。<br>
-    ② <b>两类管道都能精确钉住上游</b>（已实测 <code class="mono">finalProvider</code> 随之改变）：
-    直连管道（OpenRouter）用顶层 <code class="mono">provider.only / order</code>；
-    规划器管道（Vercel AI Gateway）必须用 <code class="mono">providerOptions.gateway.only / order</code>——
-    Cline 会丢弃顶层 <code class="mono">provider</code> 简写里的 <code class="mono">only/order</code>，但会透传 <code class="mono">providerOptions.gateway</code>。
-    两类管道还都支持 <code class="mono">sort</code>（最低成本 / 最快首字 / 最高吞吐）。<br>
-    ③ <b>目录模型 :free 变体</b>：属于直连管道，可精确钉住。<br>
-    ④ <b>多上游优先级 + 故障转移</b>：勾选多个上游即按勾选顺序逐个尝试——第一个异常（报错/网络失败/超时）自动顺切下一个，全部失败才把错误透传给客户端；「排除」的上游永不被使用（自动模式下会向网关注入排除偏好）。流式请求在首包（SSE 开始）前同样可切换，SSE 开始后透传不可重试。
+    ① <b>上游可观测</b>：订阅模型响应元数据里带背后真正的模型 ID（「背后模型」列）、可用上游列表与本次实际命中的上游。<br>
+    ② <b>钉上游：直连管道仍有效，规划器管道已失效</b>——直连（OpenRouter）管道用顶层 <code class="mono">provider.only / order</code>，实测仍能钉住；规划器（Vercel AI Gateway）管道自 2026-10-14 起已忽略 <code class="mono">providerOptions.gateway.only / order / sort</code>（各种写法都落到同一家，响应里出现 <code class="mono">affinity</code> 固定渠道）。<br>
+    ③ <b>探测手段也变了</b>：原来的「假上游」探测（<code class="mono">only:['__probe__']</code>）不再报出渠道清单，渠道改从响应元数据的 <code class="mono">fallbacksAvailable</code> 回读；拿不到清单时保留上一次结果，不再清零。<br>
+    ④ <b>上游模型覆盖</b>：订阅模型被网关改绑到私有单渠道（<code class="mono">private/*-contributor</code>）时没有备选渠道，可在「背后模型」列填一个网关目录模型（如 <code class="mono">deepseek/deepseek-v4.1-flash</code>），代理会把发往网关的 <code class="mono">model</code> 换成它——这是目前唯一还能改变实际路由的开关。<br>
+    ⑤ <b>多上游优先级 + 故障转移</b>：勾选多个上游即按勾选顺序逐个尝试——第一个异常（报错/网络失败/超时）自动顺切下一个，全部失败才把错误透传给客户端；「排除」的上游永不被使用。流式请求在首包（SSE 开始）前同样可切换，SSE 开始后透传不可重试。
   </div>
 
   <div class="toolbar">
@@ -178,7 +183,7 @@
   </div>
 
   <div class="card">
-    <h2>测试台（发一条真实请求，验证目标上游是否被网关采纳）</h2>
+    <h2>测试台（发一条真实请求，验证上游模型覆盖 / 目标上游是否被网关采纳）</h2>
     <div style="display:flex; gap:10px; flex-wrap:wrap; align-items:center;">
       <select id="testModel" style="min-width:240px"></select>
       <select id="testUpstream" style="min-width:200px"><option value="">自动（不指定上游）</option></select>
@@ -264,7 +269,9 @@ function upstreamOptions(meta, selected) {
 // 主表每行的上游优先级/排除面板：<details> 内逐行「优先 / 排除」药丸切换
 // 状态存在 data-* 属性上，切换时原地更新（updateRowUi），不重建 DOM
 function upstreamPanel(id, meta, cfg) {
-  const ups = sortedUpstreams(meta);
+  // 探测清单 + 手工添加过的 slug + 已勾选/已排除的 slug：手工添加的上游不在探测结果里，
+  // 也要渲染出行，否则用户既看不到也取消不掉
+  const ups = [...new Set([...sortedUpstreams(meta), ...(cfg.upstreams || []), ...(cfg.exclude || [])])];
   const stMap = (meta && meta.upstreamStatus) || {};
   const detail = (meta && meta.upstreamDetail) || {};
   const selected = cfg.upstreams || [];
@@ -287,14 +294,22 @@ function upstreamPanel(id, meta, cfg) {
       <button class="ghost mini arrow-btn" style="${isSel ? '' : 'display:none'}" onclick="moveDown('${id}','${u}')" title="下移降低优先级">↓</button>
     </div>`;
   }).join('');
+  const note = meta?.privateChannel
+    ? '<div class="ups-note">该模型已被网关改绑到私有单渠道，没有备选渠道；实测 planner(Vercel) 管道会忽略钉上游，勾选不改变实际路由——要改路由请在上方填「上游模型」。</div>'
+    : (meta?.pipeline === 'planner' ? '<div class="ups-note">实测（2026-10-14）：planner(Vercel) 管道已忽略 provider 偏好，勾选可能不生效；direct(OpenRouter) 管道仍有效。</div>' : '');
   return `<details class="ups-wrap">
     <summary><span class="ups-sum">${summaryChips(cfg)}</span></summary>
-    <div class="ups-panel">${rows || '<div class="empty">尚未探测到上游，先点「探测」</div>'}
+    <div class="ups-panel">${rows || '<div class="empty">尚未探测到上游，可在下方手动添加</div>'}
       <div class="ups-tools">
         <button class="ghost mini" onclick="bulkUp('${id}','all')" title="全部按可用状态排序加入优先序列">全选优先</button>
         <button class="ghost mini" onclick="bulkUp('${id}','clear')" title="清空优先与排除（回到自动）">清空</button>
         <span class="dim" style="font-size:11px; align-self:center;">点「优先」按序尝试（异常自动顺切）；点「排除」永不使用</span>
       </div>
+      <div class="up-add">
+        <input class="mono" placeholder="手动添加上游 slug，如 deepseek" title="探测拿不到清单时手工指定上游（只允许小写字母/数字/.-_）" onkeydown="if(event.key==='Enter')addUpstream('${id}', this)">
+        <button class="ghost mini" onclick="addUpstream('${id}', this.closest('.up-add').querySelector('input'))">添加</button>
+      </div>
+      ${note}
     </div>
   </details>`;
 }
@@ -311,6 +326,12 @@ function summaryChips(cfg) {
   return html;
 }
 
+// 上游模型覆盖徽章（空 = 未覆盖，不显示）
+function overrideBadge(v) {
+  if (!v) return '';
+  return `<span class="badge green" title="发往 Cline 网关的 model 已替换为该上游模型">覆盖 → ${escapeHtml(v)}</span>`;
+}
+
 function render() {
   $('#proxyBase').textContent = '代理地址：' + DATA.proxyBase + '（点击复制）';
   const rows = DATA.subscription.map((s) => {
@@ -318,14 +339,25 @@ function render() {
     const ups = (m?.upstreams?.length ?? null);
     const last = m?.lastProvider ? `<span class="badge">${m.lastProvider}</span>` : '<span class="dim">未探测</span>';
     const canon = m?.canonicalSlug ? `<span class="mono dim">${m.canonicalSlug}</span>` : '<span class="dim">—</span>';
+    // 私有单渠道：网关把订阅模型改绑到 private/* 后没有备选渠道，钉上游也不生效，不该显示成"请先探测"
+    const priv = m?.privateChannel ? '<div><span class="badge orange" title="网关已把该订阅模型改绑到私有单渠道：没有备选上游，钉上游也不生效。可在下方填写上游模型改走网关目录模型">私有单渠道·网关已改绑</span></div>' : '';
+    const fresh = (m?.probedAt && m?.freshUpstreams === 0 && ups) ? '<div class="dim" style="font-size:11px">本次探测未返回清单，已保留上次结果</div>' : '';
+    const upsCell = m?.privateChannel ? '<span class="badge orange" title="私有单渠道，无备选上游">单渠道</span>' : (ups === null ? '<span class="dim">—</span>' : ups);
     const tier0 = m?.tier0?.length ? `<div class="dim" style="font-size:11px">tier-0: ${m.tier0.join(', ')}</div>` : '';
-    const pipe = m?.pinnable ? `<span class="badge green">可精确钉住·${m.pipeline === 'planner' ? 'Vercel' : 'OpenRouter'}</span>` : '<span class="badge orange">请先探测</span>';
+    const pipe = m?.pinnable ? `<span class="badge green" title="控制台已能识别该模型所属路由管道">可识别管道·${m.pipeline === 'planner' ? 'Vercel' : 'OpenRouter'}</span>` : '<span class="badge orange">请先探测</span>';
     const mode = s.config.pinMode || 'strict';
     const sort = s.config.sort || '';
     return `<tr${LAST_ADDED.includes(s.id) ? ' class="row-new"' : ''} data-id="${s.id}">
       <td class="mono">${s.id}<div style="margin-top:4px">${pipe}</div>${tier0}</td>
-      <td>${canon}</td>
-      <td>${ups === null ? '<span class="dim">—</span>' : ups}</td>
+      <td>${canon}${priv}${fresh}
+        <div class="ovr-badge">${overrideBadge(s.config.upstreamModel)}</div>
+        <div class="ovr">
+          <input class="uminput mono" value="${escapeHtml(s.config.upstreamModel || '')}" placeholder="上游模型，如 deepseek/deepseek-v4.1-flash" title="上游模型覆盖：发往 Cline 网关时把 model 换成这里填的值（网关目录模型 id）。留空 = 用该订阅模型自带路由" onkeydown="if(event.key==='Enter')saveUpstreamModel('${s.id}', this)">
+          <button class="ghost mini" onclick="saveUpstreamModel('${s.id}', this.closest('.ovr').querySelector('input'))">应用</button>
+          <button class="ghost mini" onclick="clearUpstreamModel('${s.id}')" title="清除覆盖，恢复该订阅模型自带路由">清除</button>
+        </div>
+      </td>
+      <td>${upsCell}</td>
       <td>${last}${m?.lastMs ? `<div class="dim" style="font-size:11px">${m.lastMs} ms</div>` : ''}</td>
       <td>
         ${upstreamPanel(s.id, m, s.config)}
@@ -515,19 +547,31 @@ function traceHtml(trace) {
 function showTest(r, model, target) {
   const el = $('#testResult'); el.style.display = 'block';
   const targets = Array.isArray(target) ? target : target ? [target] : [];
+  const om = r.upstreamModel || null;
+  const head = `<div class="kvs">
+      <div>模型 <b class="mono">${escapeHtml(model)}</b></div>
+      <div>实际发送 <b class="mono">${escapeHtml(r.sentModel || model)}</b></div>
+      <div>上游模型覆盖 <b class="${om ? 'match' : 'dim'}">${om ? escapeHtml(om) : '未覆盖'}</b></div>
+    </div>`;
   if (!r.ok) {
-    el.innerHTML = `<span class="mismatch">请求失败：${escapeHtml(r.error || '')}</span>${traceHtml(r.trace)}`;
+    el.innerHTML = `${head}<span class="mismatch">请求失败：${escapeHtml(r.error || '')}</span>${traceHtml(r.trace)}`;
     return;
   }
   const hit = !targets.length || r.actual === targets[0];
   const hitExcluded = Array.isArray(r.exclude) && r.exclude.length && r.exclude.includes(r.actual);
-  el.innerHTML = `<div class="kvs">
-      <div>模型 <b class="mono">${model}</b></div>
+  // 覆盖是否被网关采纳：拿请求发的上游模型与响应回读的 canonicalSlug 对比
+  const ovrHit = om ? r.canonicalSlug === om : null;
+  const ovrLine = om
+    ? `<div class="trace">响应背后模型：<span class="tr ${ovrHit ? 'ok' : 'bad'}">${escapeHtml(r.canonicalSlug || '—')}　${ovrHit ? '✔ 覆盖已生效' : '✘ 未被采纳（网关可能已改绑该模型）'}</span></div>`
+    : '';
+  const plannerNote = r.pipeline === 'planner' ? '<div class="dim" style="margin-top:4px">planner(Vercel) 管道已忽略上游偏好（2026-10-14 实测），此处「实际上游」由网关决定。</div>' : '';
+  el.innerHTML = `${head}<div class="kvs">
       <div>目标上游 <b>${targets.length ? targets.join(' → ') : '自动'}</b></div>
       <div>实际上游 <b class="${hit && !hitExcluded ? 'match' : 'mismatch'}">${r.actual || '未知'}</b></div>
       <div>耗时 <b>${r.ms} ms</b></div>
-    </div>${traceHtml(r.trace)}
+    </div>${ovrLine}${traceHtml(r.trace)}
     ${hitExcluded ? `<div class="mismatch">⚠ 排除未生效：命中了被排除的上游 ${r.actual}（该渠道可能不在本地已知清单内，或网关未遵守白名单；先点「探测」刷新渠道列表再试）</div>` : hit ? '✔ 上游匹配，选择已生效。' : (r.actual ? '✘ 未命中首个目标上游：渠道可能限流或不可钉（点「校验」检查全部渠道）；严格模式失败会直接报错，可改用「优先+回退」。' : '该模型响应未携带上游信息，无法回读实际上游。')}
+    ${plannerNote}
     <div class="dim" style="margin-top:6px">回复：${escapeHtml(r.content || '(空)')}　·　背后模型：${r.canonicalSlug || '—'}　·　管道：${r.pipeline === 'direct' ? '直连(OpenRouter)' : r.pipeline === 'planner' ? '规划器(Vercel)' : '未知'}</div>`;
 }
 
@@ -541,18 +585,22 @@ async function saveModelCfg(id, patch) {
     exclude: patch.exclude !== undefined ? patch.exclude : (cfg.exclude || []),
     pinMode: patch.pinMode !== undefined ? patch.pinMode : (cfg.pinMode || 'strict'),
     sort: patch.sort !== undefined ? patch.sort : (cfg.sort || null),
+    upstreamModel: patch.upstreamModel !== undefined ? patch.upstreamModel : (cfg.upstreamModel || null),
   };
   try {
     const r = await api('/api/config', { perModel: { [id]: full } });
     if (r.ok) {
-      cfg.upstreams = full.upstreams; cfg.exclude = full.exclude; cfg.pinMode = full.pinMode; cfg.sort = full.sort;
+      cfg.upstreams = full.upstreams; cfg.exclude = full.exclude; cfg.pinMode = full.pinMode;
+      cfg.sort = full.sort; cfg.upstreamModel = full.upstreamModel;
       status(`${id} 配置已保存`);
     } else {
       status(`${id} 保存失败：${r.error?.message || '未知错误'}`);
       await loadAll();
     }
+    return r;
   } catch {
     await loadAll();
+    return null;
   }
 }
 
@@ -562,6 +610,61 @@ async function saveCfg(id, field, value) {
   if (field === 'pinMode') patch.pinMode = value || 'strict';
   else if (field === 'sort') patch.sort = value || null;
   await saveModelCfg(id, patch);
+}
+
+// —— 上游模型覆盖：发往网关时把 model 换成另一个上游模型（网关目录里的模型 id） ——
+// 用途：订阅模型被网关改绑到私有单渠道、钉上游又失效时，这是唯一还能改变实际路由的开关。
+const UPSTREAM_MODEL_RE = /^[a-z0-9][a-z0-9._-]*\/[a-z0-9][a-z0-9._-]*(:[a-z0-9-]+)?$/i;
+async function saveUpstreamModel(id, inputEl) {
+  const v = String(typeof inputEl === 'string' ? inputEl : (inputEl?.value || '')).trim();
+  if (v && !UPSTREAM_MODEL_RE.test(v)) { status('上游模型格式应为 provider/model，例如 deepseek/deepseek-v4.1-flash'); return; }
+  const s = DATA.subscription.find((x) => x.id === id);
+  if (!s) return;
+  const before = s.config.upstreamModel || null;
+  s.config.upstreamModel = v || null;
+  updateRowUi(id);                                     // 乐观更新徽章
+  const r = await saveModelCfg(id, { upstreamModel: v || null });
+  if (r && !r.ok) s.config.upstreamModel = before;     // 保存失败回滚
+  updateRowUi(id);
+}
+
+async function clearUpstreamModel(id) {
+  const s = DATA.subscription.find((x) => x.id === id);
+  if (!s) return;
+  s.config.upstreamModel = null;
+  updateRowUi(id);
+  await saveModelCfg(id, { upstreamModel: null });
+}
+
+// —— 手动添加上游：探测拿不到清单（私有单渠道 / 探测通道失效）时的手工入口 ——
+function addUpstream(id, inputEl) {
+  const v = String(typeof inputEl === 'string' ? inputEl : (inputEl?.value || '')).trim();
+  if (!v) return;
+  if (!/^[a-z0-9][a-z0-9._-]*$/.test(v)) { status('上游 slug 只允许小写字母/数字/.-_ ，例如 deepseek、baseten'); return; }
+  const s = DATA.subscription.find((x) => x.id === id);
+  if (!s) return;
+  const ups = [...new Set([...(s.config.upstreams || []), v])];
+  const exc = (s.config.exclude || []).filter((u) => u !== v);
+  s.config.upstreams = ups; s.config.exclude = exc;
+  // 手工 slug 不在探测清单里，补进本地 meta 才能在面板里渲染出行、也才能被取消
+  s.meta = { ...(s.meta || {}) };
+  s.meta.upstreams = [...new Set([...(s.meta.upstreams || []), v])];
+  rerenderPanel(id);
+  saveModelCfg(id, { upstreams: ups, exclude: exc });
+}
+
+// 就地重建某一行的上游面板（保留展开状态；整表重渲染会把用户展开的面板收起来）
+function rerenderPanel(id) {
+  const s = DATA.subscription.find((x) => x.id === id);
+  const tr = document.querySelector(`#subBody tr[data-id="${id}"]`);
+  if (!s || !tr) return render();
+  const old = tr.querySelector('details.ups-wrap');
+  if (!old) return;
+  const open = old.open;
+  const holder = document.createElement('div');
+  holder.innerHTML = upstreamPanel(id, s.meta, s.config);
+  const neu = holder.firstElementChild;
+  if (neu) { neu.open = open; old.replaceWith(neu); }
 }
 
 // 面板行内更新：只改 class / 文本 / onclick，绝不重建 DOM —— 面板保持展开、滚动位置不变
@@ -595,6 +698,10 @@ function updateRowUi(id) {
   });
   const sum = tr.querySelector('.ups-sum');
   if (sum) sum.innerHTML = summaryChips(cfg);
+  const ob = tr.querySelector('.ovr-badge');
+  if (ob) ob.innerHTML = overrideBadge(cfg.upstreamModel);
+  const umi = tr.querySelector('.uminput');
+  if (umi && document.activeElement !== umi) umi.value = cfg.upstreamModel || '';
   const selects = tr.cells[5].querySelectorAll('select');
   if (selects[0]) selects[0].value = cfg.pinMode || 'strict';
   if (selects[1]) selects[1].value = cfg.sort || '';
@@ -654,9 +761,9 @@ function bulkUp(id, action) {
 async function loadHistory() {
   const { history } = await api('/api/history');
   $('#histBody').innerHTML = history.length ? history.map((h) => `<tr>
-      <td>${fmt(h.ts)}</td><td class="mono">${h.model}</td>
+      <td>${fmt(h.ts)}</td><td class="mono">${escapeHtml(h.model)}${h.upstreamModel ? `<div class="dim" style="font-size:11px">→ ${escapeHtml(h.upstreamModel)}</div>` : ''}</td>
       <td>${h.account ? '<span class="badge">' + h.account + '</span>' : '<span class="dim">—</span>'}</td>
-      <td>${h.provider ? '<span class="badge">' + h.provider + '</span>' : '<span class="dim">—</span>'}</td>
+      <td>${h.interrupted ? `<span class="mismatch" title="${escapeHtml(h.error || '')}">中断</span>` : h.error ? `<span class="mismatch" title="${escapeHtml(h.error)}">失败</span>` : h.provider ? '<span class="badge">' + h.provider + '</span>' : '<span class="dim">—</span>'}</td>
       <td class="mono dim">${h.canonical || '—'}</td>
       <td>${h.ms ?? '—'} ms</td>
       <td>${h.stream ? '流式' : '非流式'}</td>

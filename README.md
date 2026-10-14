@@ -6,8 +6,9 @@
 
 **零依赖**的 Node.js 本地/服务器代理 + 网页控制台，用于 [Cline Pass](https://cline.bot/cline-pass) 订阅：
 
-- 🔍 **上游枚举与校验** —— 列出订阅模型背后每一条上游渠道，并一键实测哪些「✔可用 / ⏳限流 / ✘不可钉」
-- 🎯 **精确钉住上游** —— 严格钉住 / 优先+回退两种模式，支持按最低成本、最快首字、最高吞吐排序
+- 🔍 **上游枚举与校验** —— 列出订阅模型背后每一条上游渠道（含响应元数据里的 `fallbacksAvailable`），并一键实测哪些「✔可用 / ⏳限流 / ✘不可钉」
+- 🎯 **上游钉住** —— 严格钉住 / 优先+回退两种模式，支持按最低成本、最快首字、最高吞吐排序。**注意**：2026-10 起 Cline 网关只在直连（OpenRouter）管道上遵守上游偏好，规划器（Vercel）管道已忽略（见下文「实测记录 2026-10」）
+- 🔁 **上游模型覆盖（2026-10 新增）** —— 订阅模型被网关改绑到私有单渠道（`private/*-contributor`）后没有可选上游，可为该模型指定一个网关目录模型（如 `deepseek/deepseek-v4.1-flash`），代理会把发往网关的 `model` 换成它——这是目前唯一还能改变实际路由的开关
 - 🧬 **多上游优先级故障转移（2026-09-06 新增）** —— 勾选多个上游即按勾选顺序逐个尝试：第一个异常（报错 / 网络失败 / 超时）自动顺切下一个，全部失败才透传错误；每次尝试有独立 120s 超时与逐次尝试明细（请求头 X-Cline-Target-Upstream: a>b 与 X-Cline-Attempts，历史与测试台展示逐次尝试路径 upstream(502) 到 upstream(200)）
 - 🚫 **上游排除** —— 勾「排除」的渠道永不被使用：勾选模式下从候选中剔除；自动模式与优先+回退模式下把排除换算成 only 白名单（已知上游 - 排除项）注入，两类管道均实测生效；网关侧渠道清单更新导致白名单过期时，报错中附带的最新渠道清单会被自动学习合并
 - 👥 **账号池** —— 多账号管理、手动切换、轮询均衡、逐账号连通性测试与用量统计
@@ -99,7 +100,8 @@ location / {
 | `publicBaseUrl` | 公网代理地址（控制台展示用） |
 | `exposeCatalog` | `true` 时代理的 `/v1/models` 会合并 Cline 公开目录模型；默认 `false` 只返回订阅模型（避免客户端模型列表被淹没） |
 | `knownModels` | 订阅模型清单（控制台主表） |
-| `perModel` | 每模型的钉住配置：`{ upstream, pinMode: strict|preferred, sort: cost|ttft|tps, maxRetries }` |
+| `perModel` | 每模型的钉住配置：`{ upstream, upstreams, exclude, pinMode: strict\|preferred, sort: cost\|ttft\|tps, upstreamModel }` |
+| `perModel[模型].upstreamModel` | 上游模型覆盖：发往网关时把 `model` 换成这个网关目录模型 id（如 `deepseek/deepseek-v4.1-flash`）；空 / 缺失 = 不覆盖。控制台「背后模型」列可直接编辑 |
 | `apiKey` | 旧版单 key 字段，启动时自动迁移进 `accounts` |
 
 ---
@@ -146,6 +148,25 @@ Cline Pass 订阅模型在 Cline 网关之后分成两条管道，钉住上游�
 
 > 管道归属由 Cline 侧决定、可能随时间变化，控制台的「探测」会刷新每个模型的管道类型与渠道清单。
 
+### 实测记录（2026-10-14，网关行为变化）
+
+| 实验 | 结果 |
+|---|---|
+| `cline-pass/deepseek-v4.1-flash`（订阅模型） | 网关已改绑到 `private/deepseek-v4p1-flash-contributor`（`openai-compatible-private`），`fallbacksAvailable: []` —— **该模型已无备选上游** |
+| 同一模型 + `gateway.only:["deepseek"]` | ✘ 仍落到私有渠道：钉上游无对象可钉 |
+| 目录模型 `deepseek/deepseek-v4.1-flash` + `only` / `order` / `sort` / `models` / 顶层 `provider.*` | ✘ 全部 `finalProvider: alibaba`，响应带 `affinity:{outcome:"confirmed",pinnedProvider:"alibaba"}` —— **planner(Vercel) 管道已忽略上游偏好** |
+| 同一模型直接请求（不钉） | ✔ 200，`canonicalSlug: deepseek/deepseek-v4.1-flash`，`fallbacksAvailable` 17 家（`deepseek`、baseten、fireworks…） |
+| `cline-pass/glm-5.3-flash`（直连）+ 顶层 `provider.only:["gmicloud"]` | ✔ `provider: GMICloud` —— **direct(OpenRouter) 管道仍可钉** |
+| 「假上游」探测 `only:["__probe__"]` | ✘ 不再报出渠道清单（200 或 500 `empty response content`），探测改为回读 `fallbacksAvailable` |
+
+因此控制台自 2026-10-14 起：
+
+1. 探测结果**只增不删**（拿不到清单时保留上一次结果，不再清成 0），并显示本次新增数；
+2. `private/*` 开头的背后模型标记为「私有单渠道·网关已改绑」；
+3. 新增 **上游模型覆盖**：为该订阅模型指定一个网关目录模型，发往网关的 `model` 换成它——改路由只能靠这个。
+
+> 用上游模型覆盖时，渠道仍由网关决定（`affinity` 可能固定在某一家）；且走的是网关目录模型，计费口径可能与订阅额度不同，建议观察用量。
+
 ---
 
 ## 控制台功能一览
@@ -154,14 +175,14 @@ Cline Pass 订阅模型在 Cline 网关之后分成两条管道，钉住上游�
 |---|---|
 | 账号管理 | 账号池增删改、显隐密钥、逐账号连通性测试、单账号/轮询模式、用量统计 |
 | 访问与安全 | 修改下游代理密钥（即时生效）、公网代理地址、鉴权开关 |
-| 订阅模型 | 背后模型 / 渠道数 / 最近实际渠道；渠道下拉（带可用性标注）；严格钉住 / 优先+回退；排序 |
-| 操作按钮 | 探测（刷新渠道清单）、测试（单次钉住验证）、校验（全渠道实测地图） |
-| 测试台 | 任选模型+渠道发一条小请求，直接看网关是否采纳 |
-| 请求历史 | 自动记录每条请求的账号、实际渠道、耗时、尝试序列（最近 100 条，含流式） |
+| 订阅模型 | 背后模型（可就地编辑**上游模型覆盖**）/ 渠道数 / 最近实际渠道；渠道优先级与排除（支持手动添加上游）；严格钉住 / 优先+回退；排序 |
+| 操作按钮 | 探测（刷新渠道清单，跟随上游模型覆盖）、测试（验证覆盖与目标上游是否被采纳）、校验（全渠道实测地图） |
+| 测试台 | 任选模型+渠道发一条小请求，显示实际发送的模型、上游模型覆盖与响应回读的背后模型 |
+| 请求历史 | 自动记录每条请求的账号、实际渠道、背后模型、上游模型覆盖、耗时、尝试序列（最近 100 条，含流式） |
 | 完整目录 | Cline 公开目录模型，`:free` 变体可精确钉住 |
 
 代理同时做了兼容性标准化：解包 Cline 的 `{"data":...}` 包装为标准 OpenAI 格式、错误统一为
-`{"error":{"message":...}}`、附加 `X-Cline-Target-Upstream / X-Cline-Actual-Upstream / X-Cline-Account` 等响应头。
+`{"error":{"message":...}}`、附加 `X-Cline-Target-Upstream / X-Cline-Upstream-Model / X-Cline-Actual-Upstream / X-Cline-Canonical-Model / X-Cline-Account` 等响应头。
 
 ---
 
@@ -175,13 +196,25 @@ Cline Pass 订阅模型在 Cline 网关之后分成两条管道，钉住上游�
 能。限流是共享池的临时状态，过段时间重新「校验」即可；或改用「优先+回退」模式，限流时自动跳到其他渠道。
 
 **Q：直接用官方 API 写 `provider.only` 为什么不生效？**
-对规划器管道（走 Vercel AI Gateway 的模型）会被 Cline 网关丢弃，请改用 `providerOptions.gateway`，见上文。
+分两种情况：直连（OpenRouter）管道用顶层 `provider.only/order`；规划器（Vercel）管道的顶层 `provider.*` 会被 Cline 丢弃。
+2026-10-14 起规划器管道**连 `providerOptions.gateway` 也一并忽略**（任何写法都落到同一家，响应里带 `affinity` 固定渠道），此时只能改用「上游模型覆盖」。
+
+**Q：为什么某个模型探测出来的上游数是 0？**
+三种情况：该模型被网关改绑到 `private/*-contributor` 私有单渠道（真的没有备选上游，控制台会标「私有单渠道·网关已改绑」）；
+网关不再配合「假上游」探测报出清单；或探测请求本身失败。
+自 2026-10-14 起探测结果只增不删，拿不到清单时会保留上一次结果并标注「本次探测未返回清单」，不会再清成 0。
+
+**Q：怎么把某个订阅模型强制换到别的上游模型？**
+在该行「背后模型」列填上游模型（网关目录里的模型 id，如 `deepseek/deepseek-v4.1-flash`）并点「应用」。
+代理会把发往网关的 `model` 换成它，客户端仍然用 `cline-pass/*` 调用。点「探测」会探测这个上游模型（拿到它真正的渠道池），
+点「测试」会用响应的 `canonicalSlug` 判定覆盖是否被网关采纳。清除 = 填回空值点「应用」。
 
 **Q：两条管道的渠道清单为什么不一样？**
 钉住发生在不同后端（OpenRouter vs Vercel AI Gateway），各自支持的渠道池不同，要以对应清单为准。
 
 **Q：订阅额度怎么计？**
 经代理的请求与直连官方 API 计费一致；「探测/测试/校验」会产生极小额的真实请求（每次约 0.0002 美元级）。
+**例外**：使用「上游模型覆盖」时走的是网关目录模型，计费口径可能与订阅额度不同，注意观察用量。
 
 ---
 
